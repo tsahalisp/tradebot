@@ -2,11 +2,14 @@
 the equity curve already includes fees + 1-bar execution lag from the backtester."""
 import math
 
-_PPY = {"1m": 525600, "5m": 105120, "15m": 35040, "1h": 8760, "6h": 1460, "1d": 365}
+# Periods per year for annualising Sharpe. "1d" = equity daily bars (~252 trading days; audit D-1, 2026-09-17:
+# 365 inflated every daily equity Sharpe by sqrt(365/252) = 1.20x). "1d_24x7" = crypto daily bars (trades every day).
+# Intraday keys assume a 24x7 market (crypto); equity intraday Sharpe is not annualised correctly by them.
+_PPY = {"1m": 525600, "5m": 105120, "15m": 35040, "1h": 8760, "6h": 1460, "1d": 252, "1d_24x7": 365}
 
 
 def compute_metrics(equity, rets, pos, trades, granularity, buy_hold):
-    ppy = _PPY.get(granularity, 365)
+    ppy = _PPY.get(granularity, 252)
     total = equity[-1] / equity[0] - 1 if len(equity) > 1 else 0.0
     n = len(rets)
     if n > 1:
