@@ -1,0 +1,86 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Strategy file template. Copy this file, rename it, and change the rules.
+# Every field is read by core/config.py, which fills defaults and rejects typos.
+#
+# Example strategy: IBS mean reversion on daily bars.
+#   IBS (internal bar strength) = (close - low) / (high - low).
+#   Buy when the bar closes near its low inside a long-term uptrend,
+#   sell when it closes near its high or after a few bars.
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: ibs_meanrev
+symbol: SPY
+timeframe: 1d            # 1m 5m 15m 1h 1d. Only used for labels and time filters.
+
+account:
+  starting_equity: 10000
+
+# Indicators are computed once per bar and become columns you can reference
+# by name in conditions. Built-in types: sma, ema, rsi, atr, ibs, highest,
+# lowest, pct_change. Add your own in core/indicators.py.
+indicators:
+  ibs:    {type: ibs}
+  sma200: {type: sma, length: 200}
+  atr14:  {type: atr, length: 14}
+
+# ── Entry ────────────────────────────────────────────────────────────────────
+# A condition is [left, operator, right]. Left/right are a column name
+# (open/high/low/close/volume or any indicator above) or a number.
+# Operators: <  <=  >  >=  ==  crosses_above  crosses_below
+# mode: all = every condition must pass; any = one is enough.
+entry:
+  long:
+    mode: all
+    conditions:
+      - [ibs, "<", 0.2]
+      - [close, ">", sma200]
+  short: null            # same shape as long. null = long-only.
+  # Optional: map one column to a 0-1 confidence score (linear, clipped).
+  # Here IBS 0.2 -> 0.0 confidence, IBS 0.0 -> 1.0.
+  confidence:
+    column: ibs
+    at_zero: 0.2
+    at_one: 0.0
+  min_confidence: 0.0    # signals below this are logged and rejected
+
+# ── Exit ─────────────────────────────────────────────────────────────────────
+exit:
+  long:                  # rule-based exit, checked on the bar close
+    mode: any
+    conditions:
+      - [ibs, ">", 0.8]
+  short: null
+  stop_loss:   {type: atr, column: atr14, multiple: 2.0}   # or {type: pct, value: 0.02} or null
+  take_profit: null                                        # e.g. {type: r_multiple, value: 2.0}
+  max_bars_held: 5       # time stop; null to disable
+
+# ── Position sizing ──────────────────────────────────────────────────────────
+# fixed_shares : always `shares`
+# pct_equity   : put `pct` of equity into the position
+# risk_pct     : lose `risk_pct` of equity if the stop is hit
+#                shares = equity * risk_pct / stop_distance
+sizing:
+  method: risk_pct
+  risk_pct: 0.01
+  shares: 10
+  pct: 0.25
+  max_position_pct: 1.0  # never more than this fraction of equity in one position
+
+# ── Time filters (entries only; exits always allowed) ────────────────────────
+time_filter:
+  days: [Mon, Tue, Wed, Thu, Fri]
+  session: null          # e.g. "09:45-15:30" for intraday bars; null = any time
+  flatten_at: null       # e.g. "15:55" to close intraday positions before the bell
+
+# ── Risk limits ──────────────────────────────────────────────────────────────
+risk:
+  max_daily_loss_pct: 0.02     # stop trading for the day at -2% of start-of-day equity
+  max_daily_loss_usd: null     # optional hard $ cap; the tighter of the two wins
+  max_concurrent_positions: 1
+  max_trades_per_day: 3
+
+# ── Costs (applied by the paper broker and the backtester) ───────────────────
+costs:
+  commission_per_share: 0.005
+  min_commission: 1.0
+  slippage_bps: 2              # paid on every fill, in the adverse direction
