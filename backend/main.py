@@ -15,6 +15,43 @@ def root():
     return {"status": "TradeBot API", "version": "0.1.0"}
 
 
+@app.get("/market/pulse")
+def market_pulse():
+    """Indices, sector performance, and movers for the Investing dashboard."""
+    import market
+    return market.pulse()
+
+
+@app.get("/market/news")
+def market_news():
+    import market
+    return market.market_news()
+
+
+@app.get("/etf")
+def etf_details(ticker: str):
+    import etf
+    return etf.details(ticker.upper())
+
+
+@app.get("/macro/indicators")
+def macro_indicators():
+    import macro
+    return macro.indicators()
+
+
+@app.get("/macro/yield_curve")
+def macro_yield_curve():
+    import macro
+    return macro.yield_curve()
+
+
+@app.get("/analyze")
+def analyze_ticker(ticker: str):
+    import analyze
+    return analyze.scores(ticker.upper())
+
+
 @app.get("/holdings")
 def get_holdings():
     import holdings
