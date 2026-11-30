@@ -124,12 +124,39 @@ def remove_ticker(t):
 
 
 def graduate(notional=10000.0):
-    """Start forward paper-trading the EXACT assembled model across its universe."""
+    """Start forward paper-tracking AND nominate the model to the Firm.
+
+    Governance (2026-07-03, firm CONSTITUTION.md): this sandbox's backtester
+    is an UNCERTIFIED instrument, so 'graduation' here confers no verdict.
+    It files a nomination; the firm re-tests on certified instruments with a
+    pre-registered gate before anything is believed."""
     import paper
     m = load(); created = []
     for t in m.get("universe", ["SPY"]):
         created.append(paper.track(t, "model", notional))
     paper.step()
+    _nominate_to_firm(m)
     return {"graduated": sum(1 for c in created if c.get("status") == "tracking"),
             "already": sum(1 for c in created if c.get("status") == "already tracking"),
-            "universe": m.get("universe", [])}
+            "universe": m.get("universe", []),
+            "note": "sandbox track record only — nominated to the Firm; no verdict until re-tested on certified instruments"}
+
+
+def _nominate_to_firm(m: dict) -> None:
+    """Append a draft-hypothesis nomination to the firm's inbox. Loud on failure."""
+    from datetime import datetime
+    from pathlib import Path
+    try:
+        inbox = Path.home() / "Downloads" / "polytail" / "firm" / "NOMINATIONS.md"
+        if not inbox.exists():
+            inbox.write_text("# Firm nominations inbox\n\nCandidates from sandboxes. "
+                             "Each must be registered in HYPOTHESES.md and re-tested on "
+                             "the firm's certified engine before any verdict.\n")
+        with inbox.open("a") as f:
+            f.write(f"\n## Nomination from Investing sandbox — {datetime.now():%Y-%m-%d %H:%M}\n"
+                    f"- Model config: {m}\n"
+                    f"- Source: tradebot sandbox (UNCERTIFIED backtester — results are\n"
+                    f"  indicative only). Required next steps: register in HYPOTHESES.md\n"
+                    f"  with pre-set gate, re-run on firm engine.py + validate.py.\n")
+    except Exception as e:
+        print(f"WARN: firm nomination write failed (loud, per house rules): {e}")

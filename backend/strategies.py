@@ -151,3 +151,92 @@ META.update({
         "horizon": "Long term (risk-managed)",
     },
 })
+
+
+def seasonal_lowvol(closes, dates=None, volume=None, vol_lookback=20, vol_mult=1.1, **params):
+    """Turn-of-year seasonality, gated by a calm-volatility regime + a volume
+    'reflection' spike. Long only inside ~Dec 18 -> Jan 5 when trailing vol sits
+    below its 1-year baseline and volume confirms; flat otherwise. No look-ahead:
+    every input at bar i uses only data through bar i.
+    """
+    import statistics
+    n = len(closes)
+    pos = [0] * n
+    if not dates or n < 30:
+        return pos
+    vl = int(vol_lookback)
+    rets = [0.0] * n
+    for i in range(1, n):
+        rets[i] = (closes[i] / closes[i - 1] - 1.0) if closes[i - 1] else 0.0
+
+    def in_window(d):
+        try:
+            mo, da = int(d[5:7]), int(d[8:10])
+        except Exception:
+            return False
+        return (mo == 12 and da >= 18) or (mo == 1 and da <= 5)
+
+    for i in range(n):
+        if not (dates[i] and in_window(dates[i])):
+            continue
+        if i < vl + 5:
+            continue
+        cur_vol = statistics.pstdev(rets[i - vl + 1:i + 1])
+        hist = rets[max(1, i - 252):i + 1]
+        base_vol = statistics.pstdev(hist) if len(hist) > 5 else cur_vol
+        calm = cur_vol <= base_vol
+        vol_ok = True
+        if volume and i >= vl:
+            avg_v = sum(volume[i - vl + 1:i + 1]) / vl
+            vol_ok = (volume[i] >= float(vol_mult) * avg_v) if avg_v > 0 else True
+        pos[i] = 1 if (calm and vol_ok) else 0
+    return pos
+
+
+REGISTRY["seasonal_lowvol"] = seasonal_lowvol
+
+META["seasonal_lowvol"] = {
+    "school": "Calendar seasonality + volatility-regime filter",
+    "champions": "Rozeff & Kinney (turn-of-year effect); Haugen & Baker (low-volatility anomaly)",
+    "idea": "Lean long only into the turn-of-year window, and only when the tape is calm and volume confirms a turning point - two documented effects stacked.",
+    "works_when": "Quiet Decembers with a tax-loss-reversal / Santa-rally drift.",
+    "fails_when": "Crowding and alpha decay: the January effect has weakened for decades as it became famous. High-vol year-ends break it.",
+    "diy": "In the last two weeks of December, if the market has been calm and volume ticks up, a small long into early January has historically had a mild edge - but confirm it still exists out-of-sample before trusting it.",
+    "horizon": "Short term (seasonal window)",
+}
+
+
+def vol_target(closes, target=0.12, cap=1.5, lookback=20, **params):
+    """Volatility targeting (Moreira-Muir): scale exposure inversely to recent
+    realized volatility so risk stays roughly constant. Continuous position in
+    [0, cap] - the first fractional-position strategy. De-levers into high-vol
+    regimes (which tend to precede drawdowns) and re-risks when the tape is calm.
+    Uses only data through bar i (realized vol from the trailing `lookback`).
+    """
+    import statistics
+    import math
+    n = len(closes)
+    pos = [0.0] * n
+    lb = int(lookback)
+    rets = [0.0] * n
+    for i in range(1, n):
+        rets[i] = (closes[i] / closes[i - 1] - 1.0) if closes[i - 1] else 0.0
+    for i in range(n):
+        if i < lb:
+            continue
+        rv = statistics.pstdev(rets[i - lb + 1:i + 1]) * math.sqrt(252)
+        pos[i] = min(float(cap), float(target) / rv) if rv > 0 else float(cap)
+    return pos
+
+
+REGISTRY["vol_target"] = vol_target
+
+META["vol_target"] = {
+    "school": "Volatility targeting / risk management (managed volatility)",
+    "champions": "Moreira & Muir ('Volatility-Managed Portfolios'); risk-parity desks (AQR, Bridgewater)",
+    "idea": "Keep RISK constant instead of dollars constant: hold more when the tape is calm, less when it is stormy. High volatility clusters and tends to precede weak returns, so de-levering into it lifts risk-adjusted return.",
+    "works_when": "Almost everywhere as a risk overlay - it raises Sharpe and roughly halves drawdowns, most of all on volatile assets.",
+    "fails_when": "It gives up some raw return in exchange (you are not always fully invested), and it whipsaws exposure if vol is noisy. Not an alpha source - a risk manager.",
+    "diy": "Estimate recent volatility (e.g., 20-day). If it is above your target, size down; if below, size up (to a cap). Rebalance the exposure as vol changes.",
+    "horizon": "Any (overlay on a long position)",
+}

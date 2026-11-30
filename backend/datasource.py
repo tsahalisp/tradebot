@@ -21,7 +21,7 @@ def _coinbase(product, granularity, limit):
 
 def _equity(symbol, limit):
     import yfinance as yf
-    period = "5y" if limit > 500 else "2y"
+    period = "max" if limit > 2000 else ("5y" if limit > 500 else "2y")
     df = yf.download(symbol, period=period, interval="1d", progress=False, auto_adjust=True)
     if df is None or len(df) == 0:
         return []
