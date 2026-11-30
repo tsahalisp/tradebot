@@ -1,0 +1,149 @@
+//@version=5
+indicator("Trading Sessions", overlay=true)
+
+// Asia, London and New York as range boxes (New York time). Asia and London highs/lows can be
+// extended through the New York session as lines.
+asiaS  = input.int(1800, "Asia start (HHMM, NY time)")
+asiaE  = input.int(300, "Asia end")
+lonS   = input.int(300, "London start")
+lonE   = input.int(930, "London end")
+nyS    = input.int(930, "New York start")
+nyE    = input.int(1600, "New York end")
+showAsia = input.bool(true, "Show Asia")
+showLon  = input.bool(true, "Show London")
+showNY   = input.bool(true, "Show New York")
+extHL    = input.bool(true, "Extend Asia/London high-low lines through New York")
+keepDays = input.int(3, "Days of boxes to keep", minval=1, maxval=10)
+asiaCol = input.color(color.new(#AB47BC, 88), "Asia box")
+lonCol  = input.color(color.new(#42A5F5, 88), "London box")
+nyCol   = input.color(color.new(#FFA726, 90), "New York box")
+
+prevSun = dayofmonth - (dayofweek - 1)
+isDst = (month > 3 and month < 11) or (month == 3 and prevSun >= 8) or (month == 11 and prevSun <= 0)
+nyOff = isDst ? -4 : -5
+nyMin = ((hour * 60 + minute) + nyOff * 60 + 2880) % 1440
+hm = int(nyMin / 60) * 100 + nyMin % 60
+
+f_in(s, e) =>
+    s <= e ? (hm >= s and hm < e) : (hm >= s or hm < e)
+
+inA = f_in(asiaS, asiaE)
+inL = f_in(lonS, lonE)
+inN = f_in(nyS, nyE)
+
+var boxes = array.new_box()
+var labs = array.new_label()
+var box bA = na
+var box bL = na
+var box bN = na
+var label kA = na
+var label kL = na
+var label kN = na
+var float aH = na
+var float aL = na
+var float lH = na
+var float lL = na
+var float nH = na
+var float nL = na
+var int aStart = na
+var int lStart = na
+var line laH = na
+var line laL = na
+var line llH = na
+var line llL = na
+var label tlaH = na
+var label tlaL = na
+var label tllH = na
+var label tllL = na
+
+f_newBox(col, txt, top, bot) =>
+    b = box.new(bar_index, top, bar_index, bot, bgcolor=col, border_color=color.new(col, 40), border_width=1)
+    lb = label.new(bar_index, top, txt, style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(col, 10), size=size.tiny)
+    array.push(boxes, b)
+    array.push(labs, lb)
+    while array.size(boxes) > keepDays * 3
+        box.delete(array.shift(boxes))
+        label.delete(array.shift(labs))
+    b
+
+f_grow(b, lb, top, bot) =>
+    box.set_right(b, bar_index)
+    box.set_top(b, top)
+    box.set_bottom(b, bot)
+    label.set_y(lb, top)
+    0
+
+f_hl(l, lb, x1, p, txt, col) =>
+    line.set_x1(l, x1)
+    line.set_x2(l, bar_index)
+    line.set_y1(l, p)
+    line.set_y2(l, p)
+    line.set_color(l, col)
+    label.set_xy(lb, bar_index + 2, p)
+    label.set_text(lb, txt)
+    label.set_textcolor(lb, col)
+    0
+
+if barstate.isfirst
+    laH := line.new(0, close, 1, close, color=color.new(color.gray, 100), style=line.style_dashed, width=1)
+    laL := line.new(0, close, 1, close, color=color.new(color.gray, 100), style=line.style_dashed, width=1)
+    llH := line.new(0, close, 1, close, color=color.new(color.gray, 100), style=line.style_dashed, width=1)
+    llL := line.new(0, close, 1, close, color=color.new(color.gray, 100), style=line.style_dashed, width=1)
+    tlaH := label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(color.gray, 100), size=size.tiny)
+    tlaL := label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(color.gray, 100), size=size.tiny)
+    tllH := label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(color.gray, 100), size=size.tiny)
+    tllL := label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(color.gray, 100), size=size.tiny)
+
+// Asia
+if inA and not inA[1] and showAsia
+    aH := high
+    aL := low
+    aStart := bar_index
+    bA := f_newBox(asiaCol, "Asia", high, low)
+    kA := array.get(labs, array.size(labs) - 1)
+else if inA and showAsia and not na(bA)
+    aH := math.max(aH, high)
+    aL := math.min(aL, low)
+    f_grow(bA, kA, aH, aL)
+// London
+if inL and not inL[1] and showLon
+    lH := high
+    lL := low
+    lStart := bar_index
+    bL := f_newBox(lonCol, "London", high, low)
+    kL := array.get(labs, array.size(labs) - 1)
+else if inL and showLon and not na(bL)
+    lH := math.max(lH, high)
+    lL := math.min(lL, low)
+    f_grow(bL, kL, lH, lL)
+// New York
+if inN and not inN[1] and showNY
+    nH := high
+    nL := low
+    bN := f_newBox(nyCol, "New York", high, low)
+    kN := array.get(labs, array.size(labs) - 1)
+else if inN and showNY and not na(bN)
+    nH := math.max(nH, high)
+    nL := math.min(nL, low)
+    f_grow(bN, kN, nH, nL)
+
+// Asia/London high-low lines carried forward until the end of New York
+if barstate.islast
+    hidden = color.new(color.gray, 100)
+    carry = extHL and (inN or inL or (not inA))
+    if carry and showAsia and not na(aStart) and not inA
+        f_hl(laH, tlaH, aStart, aH, "Asia H", color.new(#CE93D8, 20))
+        f_hl(laL, tlaL, aStart, aL, "Asia L", color.new(#CE93D8, 20))
+    else
+        line.set_color(laH, hidden)
+        line.set_color(laL, hidden)
+        label.set_textcolor(tlaH, hidden)
+        label.set_textcolor(tlaL, hidden)
+    if carry and showLon and not na(lStart) and not inL
+        f_hl(llH, tllH, lStart, lH, "London H", color.new(#90CAF9, 20))
+        f_hl(llL, tllL, lStart, lL, "London L", color.new(#90CAF9, 20))
+    else
+        line.set_color(llH, hidden)
+        line.set_color(llL, hidden)
+        label.set_textcolor(tllH, hidden)
+        label.set_textcolor(tllL, hidden)

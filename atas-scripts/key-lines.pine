@@ -1,0 +1,142 @@
+//@version=5
+indicator("Key Lines", overlay=true)
+
+// The seven reference lines for the one-chart setup (2026-11-24), nothing else:
+// PD High / PD Low / PD Close (previous 9:30-16:00 session), ON High / ON Low (18:00-9:29),
+// Box High / Box Low (9:30-10:00 opening box; dashed while it forms, solid after 10:00).
+// Evidence (polytail VERDICTS): these lines behave like fake lines after a sweep (H263, H285), except PD Low,
+// whose sweeps keep going more often. They mark where to watch order flow, not where price must react.
+showPD  = input.bool(true, "Show PD High / Low / Close")
+showON  = input.bool(true, "Show ON High / Low")
+showBox = input.bool(true, "Show 9:30-10:00 opening box")
+pdCol   = input.color(color.new(#F2F2F2, 0), "PD High / Low")
+pcCol   = input.color(color.new(#9E9E9E, 0), "PD Close")
+onCol   = input.color(color.new(#B48CFF, 0), "ON High / Low")
+bxCol   = input.color(color.new(#7FA7D9, 0), "Opening box")
+
+prevSun = dayofmonth - (dayofweek - 1)
+isDst = (month > 3 and month < 11) or (month == 3 and prevSun >= 8) or (month == 11 and prevSun <= 0)
+nyOff = isDst ? -4 : -5
+nyMin = ((hour * 60 + minute) + nyOff * 60 + 2880) % 1440
+hm = int(nyMin / 60) * 100 + nyMin % 60
+
+inRth = hm >= 930 and hm < 1600
+inOn  = hm >= 1800 or hm < 930
+inBox = hm >= 930 and hm < 1000
+
+var float rH = na
+var float rL = na
+var float rC = na
+var float pdH = na
+var float pdL = na
+var float pdC = na
+var float oH = na
+var float oL = na
+var float onH = na
+var float onL = na
+var float bH = na
+var float bL = na
+var int dayStart = na
+var int onStart = na
+
+// overnight: starts at 18:00
+if inOn and not inOn[1]
+    oH := high
+    oL := low
+    onStart := bar_index
+else if inOn
+    oH := na(oH) ? high : math.max(oH, high)
+    oL := na(oL) ? low : math.min(oL, low)
+
+// cash session
+if inRth and not inRth[1]
+    if not na(rH)
+        pdH := rH
+        pdL := rL
+        pdC := rC
+    onH := oH
+    onL := oL
+    rH := high
+    rL := low
+    bH := high
+    bL := low
+    dayStart := bar_index
+else if inRth
+    rH := math.max(rH, high)
+    rL := math.min(rL, low)
+if inRth
+    rC := close
+if inBox and not na(dayStart) and bar_index > dayStart
+    bH := math.max(bH, high)
+    bL := math.min(bL, low)
+
+var line lPdH = na
+var line lPdL = na
+var line lPdC = na
+var line lOnH = na
+var line lOnL = na
+var line lBxH = na
+var line lBxL = na
+var label tPdH = na
+var label tPdL = na
+var label tPdC = na
+var label tOnH = na
+var label tOnL = na
+var label tBxH = na
+var label tBxL = na
+
+f_mk(col, st) =>
+    line.new(0, close, 1, close, color=col, style=st, width=1)
+
+f_tx(col) =>
+    label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=col, size=size.small)
+
+if barstate.isfirst
+    lPdH := f_mk(pdCol, line.style_solid)
+    lPdL := f_mk(pdCol, line.style_solid)
+    lPdC := f_mk(pcCol, line.style_dotted)
+    lOnH := f_mk(onCol, line.style_dashed)
+    lOnL := f_mk(onCol, line.style_dashed)
+    lBxH := f_mk(bxCol, line.style_dashed)
+    lBxL := f_mk(bxCol, line.style_dashed)
+    tPdH := f_tx(pdCol)
+    tPdL := f_tx(pdCol)
+    tPdC := f_tx(pcCol)
+    tOnH := f_tx(onCol)
+    tOnL := f_tx(onCol)
+    tBxH := f_tx(bxCol)
+    tBxL := f_tx(bxCol)
+
+// before 9:30 (overnight) the lines show the session that just finished and the running overnight range
+preOpen = inOn
+showPdH = preOpen ? rH : pdH
+showPdL = preOpen ? rL : pdL
+showPdC = preOpen ? rC : pdC
+showOnH = preOpen ? oH : onH
+showOnL = preOpen ? oL : onL
+x0 = preOpen ? onStart : dayStart
+
+f_set(l, t, p, txt, on, col) =>
+    if on and not na(p) and not na(x0)
+        line.set_xy1(l, x0, p)
+        line.set_xy2(l, bar_index + 3, p)
+        line.set_color(l, col)
+        label.set_xy(t, bar_index + 3, p)
+        label.set_text(t, txt)
+        label.set_textcolor(t, col)
+    else
+        line.set_color(l, color.new(col, 100))
+        label.set_textcolor(t, color.new(col, 100))
+    0
+
+if barstate.islast
+    f_set(lPdH, tPdH, showPdH, "PD High", showPD, pdCol)
+    f_set(lPdL, tPdL, showPdL, "PD Low", showPD, pdCol)
+    f_set(lPdC, tPdC, showPdC, "PD Close", showPD, pcCol)
+    f_set(lOnH, tOnH, showOnH, preOpen ? "ON High (forming)" : "ON High", showON, onCol)
+    f_set(lOnL, tOnL, showOnL, preOpen ? "ON Low (forming)" : "ON Low", showON, onCol)
+    boxDone = not inBox
+    f_set(lBxH, tBxH, preOpen ? na : bH, boxDone ? "Box High" : "Box High (forming)", showBox, bxCol)
+    f_set(lBxL, tBxL, preOpen ? na : bL, boxDone ? "Box Low" : "Box Low (forming)", showBox, bxCol)
+    line.set_style(lBxH, boxDone ? line.style_solid : line.style_dashed)
+    line.set_style(lBxL, boxDone ? line.style_solid : line.style_dashed)

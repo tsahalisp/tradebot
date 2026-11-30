@@ -1,0 +1,358 @@
+//@version=5
+indicator("Context Profile", overlay=true)
+
+// Full CME trading days (6PM to 5PM). Shows yesterday's value area, today's developing value area,
+// naked POCs from earlier days, and a small panel that says where the day stands. Context only, not signals.
+binPts    = input.float(5.0, "Bin size (points)", minval=0.25)
+vaPct     = input.float(70.0, "Value area (%)", minval=50, maxval=95)
+rthOpen   = input.int(930, "RTH open (HHMM, New York time)")
+showDev   = input.bool(true, "Show today's developing value area")
+showNaked = input.bool(true, "Show naked POCs (earlier days' POCs not revisited)")
+nakedMax  = input.int(4, "Max naked POCs shown", minval=0, maxval=10)
+nakedDays = input.int(10, "Naked POC lookback (days)", minval=1, maxval=30)
+showPanel = input.bool(true, "Show context panel")
+trendBars = input.int(10, "Developing POC trend lookback (bars)", minval=2, maxval=60)
+ibsLo     = input.float(0.2, "Weak close: IBS below", minval=0, maxval=0.5)
+ibsHi     = input.float(0.8, "Strong close: IBS above", minval=0.5, maxval=1)
+showY     = input.bool(false, "Show yesterday's value area lines (not supported by tests, H264-H267)")
+showVaRows = input.bool(false, "Show value-area rows in the panel (not supported by tests)")
+// Range card (H220, CONFIRMED). The numbers are pushed in from the Morning Brief by atas_push.py every 5 minutes.
+showCard  = input.bool(true, "Show bias + range card (top right)")
+showRng   = input.bool(true, "Draw expected high / low lines")
+rngDate   = input.int(0, "Range: date (yyyymmdd, set by atas_push)")
+rngExp    = input.float(0.0, "Range: 09:35 expected range (pts)")
+rngQ10    = input.float(0.0, "Range: 10% band (pts)")
+rngQ90    = input.float(0.0, "Range: 90% band (pts)")
+rngLeft   = input.float(0.0, "Range: range left (pts)")
+rngLeftAt = input.int(935, "Range: range left as of (HHMM)")
+rngReg    = input.int(0, "Range: regime 1 LOW 2 MID 3 HIGH")
+
+OFF = 3000
+
+prevSun = dayofmonth - (dayofweek - 1)
+isDst = (month > 3 and month < 11) or (month == 3 and prevSun >= 8) or (month == 11 and prevSun <= 0)
+nyOff = isDst ? -4 : -5
+nyMin = ((hour * 60 + minute) + nyOff * 60 + 2880) % 1440
+hm = int(nyMin / 60) * 100 + nyMin % 60
+
+var float base = na
+if na(base)
+    base := math.floor(close / binPts) * binPts
+
+var dv = array.new_float(6000, 0.0)
+var int lo = 6000
+var int hi = -1
+var int dayBar = na
+var int ydBar = na
+var float yPOC = na
+var float yVAH = na
+var float yVAL = na
+var float yHigh = na
+var float yLow = na
+var float dHigh = na
+var float dLow = na
+var float rthOpenPx = na
+var float devPOC = na
+var float devVAH = na
+var float devVAL = na
+var pocHist = array.new_float()
+var nkPx = array.new_float()
+var nkBar = array.new_int()
+var nkHit = array.new_bool()
+// last completed 9:30-16:00 session: where it closed in its range (IBS, H217/H234/H235)
+var bool rthOn = false
+var float rH = na
+var float rL = na
+var float rC = na
+var float lastIBS = na
+
+f_px(idx) =>
+    base + (idx - OFF + 0.5) * binPts
+
+// value area: start at the POC bin, add the bigger neighbour until vaPct of volume is covered
+f_va(v, a, b, out) =>
+    array.clear(out)
+    if b >= a
+        tot = 0.0
+        pi = a
+        pv = -1.0
+        for i = a to b
+            x = array.get(v, i)
+            tot += x
+            if x > pv
+                pv := x
+                pi := i
+        lo2 = pi
+        hi2 = pi
+        acc = pv
+        while acc < tot * vaPct / 100 and (lo2 > a or hi2 < b)
+            up = hi2 < b ? array.get(v, hi2 + 1) : -1.0
+            dn = lo2 > a ? array.get(v, lo2 - 1) : -1.0
+            if up >= dn
+                hi2 += 1
+                acc += up
+            else
+                lo2 -= 1
+                acc += dn
+        array.push(out, f_px(pi))
+        array.push(out, f_px(hi2) + binPts / 2)
+        array.push(out, f_px(lo2) - binPts / 2)
+    0
+
+gapMs = bar_index > 0 ? time - time[1] : 0
+newDay = bar_index > 0 and gapMs >= 45 * 60 * 1000
+// bar length = smallest gap seen between bars. The RTH range needs bars that start exactly at 9:30,
+// i.e. 30-min or faster bars that divide 9:30 evenly (1/3/5/15/30m). On 1H bars the 9:00 bar starts
+// before the open and gets dropped, so the 9:30-10:00 range was missing (11/24: showed 0.16, true 0.52).
+var int minGapMs = na
+if gapMs > 0
+    minGapMs := na(minGapMs) ? gapMs : math.min(minGapMs, gapMs)
+barMin = na(minGapMs) ? 0 : int(minGapMs / 60000)
+rthTfOk = barMin > 0 and barMin <= 30 and 570 % barMin == 0
+tmp = array.new_float()
+
+if newDay
+    if hi >= lo
+        f_va(dv, lo, hi, tmp)
+        yPOC := array.get(tmp, 0)
+        yVAH := array.get(tmp, 1)
+        yVAL := array.get(tmp, 2)
+        yHigh := dHigh
+        yLow := dLow
+        ydBar := dayBar
+        array.push(nkPx, yPOC)
+        array.push(nkBar, bar_index)
+        array.push(nkHit, false)
+        while array.size(nkPx) > nakedDays
+            array.remove(nkPx, 0)
+            array.remove(nkBar, 0)
+            array.remove(nkHit, 0)
+    array.fill(dv, 0.0)
+    lo := 6000
+    hi := -1
+    dHigh := na
+    dLow := na
+    rthOpenPx := na
+    array.clear(pocHist)
+inRth = hm >= rthOpen and hm < 1600
+if rthOn and (not inRth or newDay)
+    if rH > rL
+        lastIBS := (rC - rL) / (rH - rL)
+    rthOn := false
+if inRth
+    if not rthOn
+        rthOn := true
+        rH := high
+        rL := low
+    rH := math.max(rH, high)
+    rL := math.min(rL, low)
+    rC := close
+if na(dayBar) or newDay
+    dayBar := bar_index
+
+dHigh := na(dHigh) ? high : math.max(dHigh, high)
+dLow := na(dLow) ? low : math.min(dLow, low)
+if hm == rthOpen and na(rthOpenPx)
+    rthOpenPx := open
+
+// naked POCs: hit once price trades through them on a later bar
+if array.size(nkPx) > 0
+    for i = 0 to array.size(nkPx) - 1
+        if bar_index > array.get(nkBar, i) and low <= array.get(nkPx, i) and high >= array.get(nkPx, i)
+            array.set(nkHit, i, true)
+
+// add this bar's volume
+lv = footprint.levels()
+nl = array.size(lv)
+added = false
+if nl > 0
+    for i = 0 to nl - 1
+        l = array.get(lv, i)
+        p = float(l.price)
+        idx = int(math.floor((p - base) / binPts)) + OFF
+        if idx >= 0 and idx < 6000
+            array.set(dv, idx, array.get(dv, idx) + float(l.volume))
+            lo := math.min(lo, idx)
+            hi := math.max(hi, idx)
+            added := true
+if not added
+    i1 = int(math.floor((low - base) / binPts)) + OFF
+    i2 = int(math.floor((high - base) / binPts)) + OFF
+    cnt = i2 - i1 + 1
+    for idx = i1 to i2
+        if idx >= 0 and idx < 6000
+            array.set(dv, idx, array.get(dv, idx) + volume / cnt)
+            lo := math.min(lo, idx)
+            hi := math.max(hi, idx)
+
+// developing value area (computed every bar so the POC trend can be measured)
+f_va(dv, lo, hi, tmp)
+if array.size(tmp) == 3
+    devPOC := array.get(tmp, 0)
+    devVAH := array.get(tmp, 1)
+    devVAL := array.get(tmp, 2)
+array.push(pocHist, devPOC)
+
+// ---------- drawing ----------
+var lY = array.new_line()
+var lD = array.new_line()
+var lN = array.new_line()
+var lbY = array.new_label()
+var lbN = array.new_label()
+var tb = table.new(position.top_center, 2, 7, bgcolor=color.new(#0D1117, 15), border_color=color.new(#30363D, 0), border_width=1)
+if barstate.isfirst
+    for i = 0 to 2
+        array.push(lY, line.new(0, close, 1, close, color=color.new(color.gray, 100), extend=extend.right))
+        array.push(lD, line.new(0, close, 1, close, color=color.new(color.gray, 100), extend=extend.right))
+        array.push(lbY, label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(color.gray, 100), size=size.tiny))
+    for i = 0 to 9
+        array.push(lN, line.new(0, close, 1, close, color=color.new(color.gray, 100), extend=extend.right))
+        array.push(lbN, label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(color.gray, 100), size=size.tiny))
+
+f_ln(l, x1, p, col, w, dashed) =>
+    line.set_x1(l, x1)
+    line.set_x2(l, bar_index)
+    line.set_y1(l, p)
+    line.set_y2(l, p)
+    line.set_color(l, col)
+    line.set_width(l, w)
+    line.set_style(l, dashed ? line.style_dashed : line.style_solid)
+    0
+
+f_lb(lb, p, txt, col) =>
+    label.set_xy(lb, bar_index + 2, p)
+    label.set_text(lb, txt)
+    label.set_textcolor(lb, col)
+    0
+
+f_where(p, a, b) =>
+    p > a ? "ABOVE" : p < b ? "BELOW" : "INSIDE"
+
+if barstate.islast
+    hidden = color.new(color.gray, 100)
+    if showY and not na(yPOC)
+        // yesterday: white value area edges, gold POC
+        f_ln(array.get(lY, 0), ydBar, yVAH, color.new(#E6EDF3, 30), 2, false)
+        f_ln(array.get(lY, 1), ydBar, yVAL, color.new(#E6EDF3, 30), 2, false)
+        f_ln(array.get(lY, 2), ydBar, yPOC, color.new(#FFC857, 20), 2, false)
+        f_lb(array.get(lbY, 0), yVAH, "yVAH", color.new(#E6EDF3, 20))
+        f_lb(array.get(lbY, 1), yVAL, "yVAL", color.new(#E6EDF3, 20))
+        f_lb(array.get(lbY, 2), yPOC, "yPOC", color.new(#FFC857, 10))
+    else
+        for i = 0 to 2
+            line.set_color(array.get(lY, i), hidden)
+            label.set_textcolor(array.get(lbY, i), hidden)
+    if showDev and not na(devPOC)
+        // today, developing: thin teal
+        f_ln(array.get(lD, 0), dayBar, devVAH, color.new(#2EC4B6, 40), 1, true)
+        f_ln(array.get(lD, 1), dayBar, devVAL, color.new(#2EC4B6, 40), 1, true)
+        f_ln(array.get(lD, 2), dayBar, devPOC, color.new(#2EC4B6, 10), 2, true)
+    else
+        for i = 0 to 2
+            line.set_color(array.get(lD, i), hidden)
+    // naked POCs, newest first, skipping yesterday's (already drawn)
+    shown = 0
+    for k = 0 to 9
+        line.set_color(array.get(lN, k), hidden)
+        label.set_textcolor(array.get(lbN, k), hidden)
+    if showNaked and array.size(nkPx) > 1
+        for r = 1 to array.size(nkPx) - 1
+            i = array.size(nkPx) - 1 - r
+            if i >= 0 and shown < nakedMax and not array.get(nkHit, i)
+                p = array.get(nkPx, i)
+                f_ln(array.get(lN, shown), array.get(nkBar, i), p, color.new(#F4A261, 35), 1, true)
+                f_lb(array.get(lbN, shown), p, "nPOC -" + str.tostring(r + 1) + "d", color.new(#F4A261, 20))
+                shown += 1
+
+    if showPanel and showVaRows and not na(yPOC)
+        nowWhere = f_where(close, yVAH, yVAL)
+        openWhere = na(rthOpenPx) ? "-" : f_where(rthOpenPx, yVAH, yVAL)
+        mig = na(devVAL) ? "-" : devVAL > yVAH ? "HIGHER (no overlap)" : devVAH < yVAL ? "LOWER (no overlap)" : devPOC > yVAH ? "HIGHER (overlapping)" : devPOC < yVAL ? "LOWER (overlapping)" : "INSIDE yesterday"
+        nH = array.size(pocHist)
+        pTr = "-"
+        if nH > trendBars
+            p0 = array.get(pocHist, nH - 1 - trendBars)
+            p1 = array.get(pocHist, nH - 1)
+            pTr := p1 > p0 ? "rising" : p1 < p0 ? "falling" : "flat"
+        rng = dHigh - dLow
+        shape = "-"
+        if rng > 0 and not na(devPOC)
+            pos = (devPOC - dLow) / rng
+            shape := pos > 0.66 ? "P (value built high)" : pos < 0.34 ? "b (value built low)" : "D (balanced)"
+        backIn = (openWhere == "ABOVE" or openWhere == "BELOW") and nowWhere == "INSIDE"
+        hdrC = color.new(#8B949E, 0)
+        txtC = color.new(#E6EDF3, 0)
+        if true
+            table.cell(tb, 0, 0, "Context", text_color=hdrC, text_size=size.small)
+            table.cell(tb, 1, 0, "vs yesterday's value", text_color=hdrC, text_size=size.small)
+            table.cell(tb, 0, 1, "9:30 open", text_color=hdrC, text_size=size.small)
+            table.cell(tb, 1, 1, openWhere, text_color=txtC, text_size=size.small)
+            table.cell(tb, 0, 2, "Price now", text_color=hdrC, text_size=size.small)
+            table.cell(tb, 1, 2, nowWhere, text_color=nowWhere == "ABOVE" ? color.new(#3FB950, 0) : nowWhere == "BELOW" ? color.new(#F85149, 0) : txtC, text_size=size.small)
+            table.cell(tb, 0, 3, "Value today", text_color=hdrC, text_size=size.small)
+            table.cell(tb, 1, 3, mig, text_color=txtC, text_size=size.small)
+            table.cell(tb, 0, 4, "Dev. POC", text_color=hdrC, text_size=size.small)
+            table.cell(tb, 1, 4, pTr, text_color=txtC, text_size=size.small)
+            table.cell(tb, 0, 5, "Shape so far", text_color=hdrC, text_size=size.small)
+            table.cell(tb, 1, 5, shape, text_color=txtC, text_size=size.small)
+            table.cell(tb, 0, 6, "Note", text_color=hdrC, text_size=size.small)
+            table.cell(tb, 1, 6, backIn ? "Opened outside, now back inside: rotation possible (weak, H264)" : "-", text_color=backIn ? color.new(#D29922, 0) : txtC, text_size=size.small)
+
+// ---------- bias + range card (top right) and expected high / low lines ----------
+todayYmd = year * 10000 + month * 100 + dayofmonth
+var float sH = na
+var float sL = na
+var int sDay = na
+if inRth and hm >= rngLeftAt
+    if na(sDay) or sDay != todayYmd
+        sH := high
+        sL := low
+        sDay := todayYmd
+    else
+        sH := math.max(sH, high)
+        sL := math.min(sL, low)
+var card = table.new(position.top_right, 2, 5, bgcolor=color.new(#0D1117, 10), border_color=color.new(#30363D, 0), border_width=1)
+var line eHi = line.new(0, close, 1, close, color=color.new(#FFB000, 100), style=line.style_dashed, width=1)
+var line eLo = line.new(0, close, 1, close, color=color.new(#FFB000, 100), style=line.style_dashed, width=1)
+var label teHi = label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(#FFB000, 100), size=size.small)
+var label teLo = label.new(0, close, "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=color.new(#FFB000, 100), size=size.small)
+if barstate.islast
+    hdr = color.new(#8B949E, 0)
+    txt = color.new(#E6EDF3, 0)
+    fresh = rngDate == todayYmd and rngExp > 0
+    if showCard
+        ibsTxt = not rthTfOk ? "- (use a 1/3/5/15/30-min chart)" : na(lastIBS) ? "-" : str.tostring(lastIBS, "0.00") + (lastIBS < ibsLo ? "  weak close -> lean LONG" : lastIBS > ibsHi ? "  strong close -> lean SHORT" : "  mid-range -> no lean")
+        ibsCol = not rthTfOk or na(lastIBS) ? txt : lastIBS < ibsLo ? color.new(#3FB950, 0) : lastIBS > ibsHi ? color.new(#F85149, 0) : txt
+        table.cell(card, 0, 0, "Bias (last RTH close)", text_color=hdr, text_size=size.small)
+        table.cell(card, 1, 0, ibsTxt, text_color=ibsCol, text_size=size.small)
+        regTxt = rngReg == 3 ? "HIGH" : rngReg == 2 ? "MID" : rngReg == 1 ? "LOW" : "-"
+        regCol = rngReg == 3 ? color.new(#FFB000, 0) : rngReg == 1 ? color.new(#7CC0FF, 0) : txt
+        table.cell(card, 0, 1, "Range today (H220)", text_color=hdr, text_size=size.small)
+        table.cell(card, 1, 1, fresh ? str.tostring(rngExp, "0") + " pts  (" + str.tostring(rngQ10, "0") + "-" + str.tostring(rngQ90, "0") + ")  " + regTxt : "waiting for 09:35 forecast", text_color=fresh ? regCol : hdr, text_size=size.small)
+        usedTxt = "-"
+        if fresh and not na(sH) and sDay == todayYmd and rngLeft > 0
+            usedTxt := str.tostring(100 * (sH - sL) / rngLeft, "0") + "% used"
+        latH = math.floor(rngLeftAt / 100)
+        latM = rngLeftAt - latH * 100
+        lat = str.tostring(latH) + ":" + str.tostring(latM, "00")
+        table.cell(card, 0, 2, "Range left", text_color=hdr, text_size=size.small)
+        table.cell(card, 1, 2, fresh ? str.tostring(rngLeft, "0") + " pts as of " + lat + "  (" + usedTxt + ")" : "-", text_color=txt, text_size=size.small)
+        table.cell(card, 0, 3, "Stop size (10% of left)", text_color=hdr, text_size=size.small)
+        table.cell(card, 1, 3, fresh ? str.tostring(0.10 * rngLeft, "0") + " pts" : "-", text_color=txt, text_size=size.small)
+        table.cell(card, 0, 4, "Note", text_color=hdr, text_size=size.small)
+        table.cell(card, 1, 4, "size and room only, not direction (H221 touch odds not confirmed)", text_color=hdr, text_size=size.tiny)
+    showL = showRng and fresh and not na(sH) and sDay == todayYmd and rngLeft > 0
+    hiP = showL ? sL + rngLeft : close
+    loP = showL ? sH - rngLeft : close
+    line.set_xy1(eHi, bar_index - 40, hiP)
+    line.set_xy2(eHi, bar_index + 3, hiP)
+    line.set_xy1(eLo, bar_index - 40, loP)
+    line.set_xy2(eLo, bar_index + 3, loP)
+    line.set_color(eHi, color.new(#FFB000, showL ? 20 : 100))
+    line.set_color(eLo, color.new(#FFB000, showL ? 20 : 100))
+    label.set_xy(teHi, bar_index + 3, hiP)
+    label.set_xy(teLo, bar_index + 3, loP)
+    label.set_text(teHi, "Exp. high (low + range left)")
+    label.set_text(teLo, "Exp. low (high - range left)")
+    label.set_textcolor(teHi, color.new(#FFB000, showL ? 0 : 100))
+    label.set_textcolor(teLo, color.new(#FFB000, showL ? 0 : 100))

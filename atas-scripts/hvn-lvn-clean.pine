@@ -1,0 +1,374 @@
+//@version=5
+indicator("HVN LVN Clean", overlay=true)
+
+// Profiles are full CME trading days (6PM to 5PM), no 9:30 split.
+binPts     = input.float(5.0, "Bin size (points)", minval=0.25)
+smoothN    = input.int(2, "Smoothing (bins each side, day)", minval=0, maxval=10)
+minDepth   = input.float(35.0, "LVN min depth (% below the smaller side peak)", minval=0, maxval=100)
+showDay    = input.bool(true, "Yesterday (full day)")
+sepDay     = input.float(20.0, "Yesterday: min distance between levels (pts)", minval=0)
+showWkDev  = input.bool(true, "This week (developing)")
+showWk     = input.bool(true, "Last week")
+sepWk      = input.float(40.0, "Week: min distance between levels (pts)", minval=0)
+showMo     = input.bool(true, "Last month")
+sepMo      = input.float(80.0, "Month: min distance between levels (pts)", minval=0)
+hideTested = input.bool(true, "Hide levels once price has traded through them")
+bandPts    = input.float(6.0, "Band height (points)", minval=0.5, maxval=50)
+mergePts   = input.float(12.0, "Merge levels closer than (points)", minval=0, maxval=100)
+extBars    = input.int(25, "Bands extend past the last bar (bars)", minval=5, maxval=200)
+hvnCol     = input.color(color.new(#FFB300, 15), "HVN color")
+lvnCol     = input.color(color.new(#4FC3F7, 15), "LVN color")
+showLbl    = input.bool(true, "Show labels")
+nDayH      = input.int(5, "Yesterday: HVNs", minval=0, maxval=6)
+nDayL      = input.int(4, "Yesterday: LVNs", minval=0, maxval=6)
+nWkH       = input.int(4, "Weeks: HVNs", minval=0, maxval=4)
+nWkL       = input.int(3, "Weeks: LVNs", minval=0, maxval=4)
+nMoH       = input.int(4, "Last month: HVNs", minval=0, maxval=4)
+nMoL       = input.int(3, "Last month: LVNs", minval=0, maxval=4)
+
+OFF = 3000
+
+// one fixed price grid, so every profile shares the same bins
+var float base = na
+if na(base)
+    base := math.floor(close / binPts) * binPts
+
+var dayV = array.new_float(6000, 0.0)
+var wkV = array.new_float(6000, 0.0)
+var moV = array.new_float(6000, 0.0)
+var int dLo = 6000
+var int dHi = -1
+var int wLo = 6000
+var int wHi = -1
+var int mLo = 6000
+var int mHi = -1
+var int dayBar = na
+var int wkBar = na
+var int moBar = na
+var int pdBar = na
+var int pwBar = na
+var int pmBar = na
+var int lastMonth = na
+
+var pdH = array.new_float()
+var pdL = array.new_float()
+var pwH = array.new_float()
+var pwL = array.new_float()
+var pmH = array.new_float()
+var pmL = array.new_float()
+var cwH = array.new_float()
+var cwL = array.new_float()
+var pdHs = array.new_float()
+var pdLs = array.new_float()
+var pwHs = array.new_float()
+var pwLs = array.new_float()
+var pmHs = array.new_float()
+var pmLs = array.new_float()
+var cwHs = array.new_float()
+var cwLs = array.new_float()
+var tdH = array.new_bool()
+var tdL = array.new_bool()
+var twH = array.new_bool()
+var twL = array.new_bool()
+var tmH = array.new_bool()
+var tmL = array.new_bool()
+
+var bands = array.new_box()
+if barstate.isfirst
+    for i = 0 to 39
+        array.push(bands, box.new(0, close, 1, close, bgcolor=color.new(color.gray, 100), border_color=color.new(color.gray, 100), text="", text_color=color.new(color.gray, 100), text_halign=text.align_right, text_valign=text.align_center, text_size=size.tiny))
+
+f_levels(v, lo, hi, outH, outL, outHs, outLs, nH, nL, dep, sm, sep) =>
+    array.clear(outH)
+    array.clear(outL)
+    array.clear(outHs)
+    array.clear(outLs)
+    if hi - lo >= 4
+        n = hi - lo + 1
+        s = array.new_float(n, 0.0)
+        for i = 0 to n - 1
+            acc = 0.0
+            cnt = 0
+            for k = -sm to sm
+                j = lo + i + k
+                if j >= lo and j <= hi
+                    acc += array.get(v, j)
+                    cnt += 1
+            array.set(s, i, cnt > 0 ? acc / cnt : 0.0)
+        smax = 0.0
+        for i = 0 to n - 1
+            smax := math.max(smax, array.get(s, i))
+        pkI = array.new_int()
+        pkV = array.new_float()
+        for i = 1 to n - 2
+            a = array.get(s, i)
+            if a >= array.get(s, i - 1) and a > array.get(s, i + 1)
+                array.push(pkI, i)
+                array.push(pkV, a)
+        used = array.new_bool(array.size(pkI), false)
+        for r = 1 to nH
+            best = -1
+            bestV = -1.0
+            for q = 0 to array.size(pkI) - 1
+                if array.size(pkI) > 0 and not array.get(used, q) and array.get(pkV, q) > bestV
+                    pr = base + (lo + array.get(pkI, q) - OFF + 0.5) * binPts
+                    ok = true
+                    for e = 0 to array.size(outH) - 1
+                        if array.size(outH) > 0 and math.abs(array.get(outH, e) - pr) < sep
+                            ok := false
+                    if ok
+                        best := q
+                        bestV := array.get(pkV, q)
+            if best >= 0
+                array.set(used, best, true)
+                array.push(outH, base + (lo + array.get(pkI, best) - OFF + 0.5) * binPts)
+                array.push(outHs, smax > 0 ? array.get(pkV, best) / smax * 100 : 0.0)
+        pre = array.new_float(n, 0.0)
+        suf = array.new_float(n, 0.0)
+        m = 0.0
+        for i = 0 to n - 1
+            m := math.max(m, array.get(s, i))
+            array.set(pre, i, m)
+        m2 = 0.0
+        for r = 0 to n - 1
+            i = n - 1 - r
+            m2 := math.max(m2, array.get(s, i))
+            array.set(suf, i, m2)
+        vlI = array.new_int()
+        vlS = array.new_float()
+        for i = 1 to n - 2
+            a = array.get(s, i)
+            if a <= array.get(s, i - 1) and a < array.get(s, i + 1)
+                side = math.min(array.get(pre, i), array.get(suf, i))
+                if side > 0 and (side - a) / side * 100 >= dep
+                    array.push(vlI, i)
+                    array.push(vlS, (side - a) / side * 100)
+        usedL = array.new_bool(array.size(vlI), false)
+        for r = 1 to nL
+            best = -1
+            bestV = -1.0
+            for q = 0 to array.size(vlI) - 1
+                if array.size(vlI) > 0 and not array.get(usedL, q) and array.get(vlS, q) > bestV
+                    pr = base + (lo + array.get(vlI, q) - OFF + 0.5) * binPts
+                    ok = true
+                    for e = 0 to array.size(outL) - 1
+                        if array.size(outL) > 0 and math.abs(array.get(outL, e) - pr) < sep
+                            ok := false
+                    if ok
+                        best := q
+                        bestV := array.get(vlS, q)
+            if best >= 0
+                array.set(usedL, best, true)
+                array.push(outL, base + (lo + array.get(vlI, best) - OFF + 0.5) * binPts)
+                array.push(outLs, array.get(vlS, best))
+    0
+
+f_resetFlags(levels, flags) =>
+    array.clear(flags)
+    for i = 0 to array.size(levels) - 1
+        if array.size(levels) > 0
+            array.push(flags, false)
+    0
+
+f_touch(levels, flags) =>
+    for i = 0 to array.size(levels) - 1
+        if array.size(levels) > 0 and array.size(flags) > i
+            p = array.get(levels, i)
+            if low <= p and high >= p
+                array.set(flags, i, true)
+    0
+
+// Boundaries. A new trading day starts after the daily halt (a gap of 45+ min between bars);
+// a new week after the weekend (gap of 24h+); a new month when the calendar month changes.
+gapMs = bar_index > 0 ? time - time[1] : 0
+newDay = bar_index > 0 and gapMs >= 45 * 60 * 1000
+newWeek = bar_index > 0 and gapMs >= 24 * 60 * 60 * 1000
+newMonth = not na(lastMonth) and month != lastMonth
+lastMonth := month
+
+if newDay or newWeek
+    if dHi >= dLo
+        f_levels(dayV, dLo, dHi, pdH, pdL, pdHs, pdLs, nDayH, nDayL, minDepth, smoothN, sepDay)
+        f_resetFlags(pdH, tdH)
+        f_resetFlags(pdL, tdL)
+        pdBar := dayBar
+    array.fill(dayV, 0.0)
+    dLo := 6000
+    dHi := -1
+    dayBar := bar_index
+if newWeek
+    if wHi >= wLo
+        f_levels(wkV, wLo, wHi, pwH, pwL, pwHs, pwLs, nWkH, nWkL, minDepth, smoothN * 2, sepWk)
+        f_resetFlags(pwH, twH)
+        f_resetFlags(pwL, twL)
+        pwBar := wkBar
+    array.fill(wkV, 0.0)
+    wLo := 6000
+    wHi := -1
+    wkBar := bar_index
+if newMonth
+    if mHi >= mLo
+        f_levels(moV, mLo, mHi, pmH, pmL, pmHs, pmLs, nMoH, nMoL, minDepth, smoothN * 4, sepMo)
+        f_resetFlags(pmH, tmH)
+        f_resetFlags(pmL, tmL)
+        pmBar := moBar
+    array.fill(moV, 0.0)
+    mLo := 6000
+    mHi := -1
+    moBar := bar_index
+if na(dayBar)
+    dayBar := bar_index
+if na(wkBar)
+    wkBar := bar_index
+if na(moBar)
+    moBar := bar_index
+
+f_touch(pdH, tdH)
+f_touch(pdL, tdL)
+f_touch(pwH, twH)
+f_touch(pwL, twL)
+f_touch(pmH, tmH)
+f_touch(pmL, tmL)
+
+// add this bar's volume (footprint if available, else spread over the bar's range)
+lv = footprint.levels()
+nl = array.size(lv)
+added = false
+if nl > 0
+    for i = 0 to nl - 1
+        lev = array.get(lv, i)
+        p = float(lev.price)
+        if p >= low and p <= high
+            idx = int(math.floor((p - base) / binPts)) + OFF
+            if idx >= 0 and idx < 6000
+                vv = float(lev.volume)
+                array.set(dayV, idx, array.get(dayV, idx) + vv)
+                array.set(wkV, idx, array.get(wkV, idx) + vv)
+                array.set(moV, idx, array.get(moV, idx) + vv)
+                dLo := math.min(dLo, idx)
+                dHi := math.max(dHi, idx)
+                wLo := math.min(wLo, idx)
+                wHi := math.max(wHi, idx)
+                mLo := math.min(mLo, idx)
+                mHi := math.max(mHi, idx)
+                added := true
+if not added
+    i1 = int(math.floor((low - base) / binPts)) + OFF
+    i2 = int(math.floor((high - base) / binPts)) + OFF
+    cnt = i2 - i1 + 1
+    for idx = i1 to i2
+        if idx >= 0 and idx < 6000
+            vv = volume / cnt
+            array.set(dayV, idx, array.get(dayV, idx) + vv)
+            array.set(wkV, idx, array.get(wkV, idx) + vv)
+            array.set(moV, idx, array.get(moV, idx) + vv)
+            dLo := math.min(dLo, idx)
+            dHi := math.max(dHi, idx)
+            wLo := math.min(wLo, idx)
+            wHi := math.max(wHi, idx)
+            mLo := math.min(mLo, idx)
+            mHi := math.max(mHi, idx)
+
+var lP = array.new_float()
+var lH = array.new_bool()
+var lT = array.new_string()
+var lS = array.new_float()
+var lX = array.new_int()
+
+f_collect(arr, str, flags, x1, isHvn, tag) =>
+    if not na(x1)
+        for j = 0 to array.size(arr) - 1
+            if array.size(arr) > j
+                tested = array.size(flags) > j and array.get(flags, j)
+                if not (hideTested and tested)
+                    array.push(lP, array.get(arr, j))
+                    array.push(lH, isHvn)
+                    array.push(lT, tag)
+                    array.push(lS, array.size(str) > j ? array.get(str, j) : 0.0)
+                    array.push(lX, x1)
+    0
+
+if barstate.islast
+    if wHi >= wLo
+        f_levels(wkV, wLo, wHi, cwH, cwL, cwHs, cwLs, nWkH, nWkL, minDepth, smoothN * 2, sepWk)
+    none = array.new_bool()
+    emptyF = array.new_float()
+    array<float> aDH = showDay ? pdH : emptyF
+    array<float> aDL = showDay ? pdL : emptyF
+    array<float> aCH = showWkDev ? cwH : emptyF
+    array<float> aCL = showWkDev ? cwL : emptyF
+    array<float> aWH = showWk ? pwH : emptyF
+    array<float> aWL = showWk ? pwL : emptyF
+    array<float> aMH = showMo ? pmH : emptyF
+    array<float> aML = showMo ? pmL : emptyF
+    array.clear(lP)
+    array.clear(lH)
+    array.clear(lT)
+    array.clear(lS)
+    array.clear(lX)
+    f_collect(aDH, pdHs, tdH, pdBar, true, "Y")
+    f_collect(aDL, pdLs, tdL, pdBar, false, "Y")
+    f_collect(aCH, cwHs, none, wkBar, true, "W")
+    f_collect(aCL, cwLs, none, wkBar, false, "W")
+    f_collect(aWH, pwHs, twH, pwBar, true, "LW")
+    f_collect(aWL, pwLs, twL, pwBar, false, "LW")
+    f_collect(aMH, pmHs, tmH, pmBar, true, "LM")
+    f_collect(aML, pmLs, tmL, pmBar, false, "LM")
+    m = array.size(lP)
+    // sort everything by price
+    if m > 1
+        for q = 1 to m - 1
+            w = q
+            while w > 0 and array.get(lP, w - 1) > array.get(lP, w)
+                tp = array.get(lP, w)
+                th = array.get(lH, w)
+                tt = array.get(lT, w)
+                ts = array.get(lS, w)
+                tx = array.get(lX, w)
+                array.set(lP, w, array.get(lP, w - 1))
+                array.set(lH, w, array.get(lH, w - 1))
+                array.set(lT, w, array.get(lT, w - 1))
+                array.set(lS, w, array.get(lS, w - 1))
+                array.set(lX, w, array.get(lX, w - 1))
+                array.set(lP, w - 1, tp)
+                array.set(lH, w - 1, th)
+                array.set(lT, w - 1, tt)
+                array.set(lS, w - 1, ts)
+                array.set(lX, w - 1, tx)
+                w -= 1
+    // merge neighbours of the same type into one band, label lists every source
+    k = 0
+    ii = 0
+    while ii < m and k < 40
+        isH = array.get(lH, ii)
+        p0 = array.get(lP, ii)
+        bestP = p0
+        bestS = array.get(lS, ii)
+        x1 = array.get(lX, ii)
+        txt = array.get(lT, ii) + " " + str.tostring(array.get(lS, ii), "#")
+        jj = ii + 1
+        while jj < m and array.get(lH, jj) == isH and array.get(lP, jj) - p0 <= mergePts
+            sj = array.get(lS, jj)
+            txt := txt + " · " + array.get(lT, jj) + " " + str.tostring(sj, "#")
+            if sj > bestS
+                bestS := sj
+                bestP := array.get(lP, jj)
+            x1 := math.min(x1, array.get(lX, jj))
+            jj += 1
+        b = array.get(bands, k)
+        c = isH ? hvnCol : lvnCol
+        box.set_left(b, x1)
+        box.set_right(b, bar_index + extBars)
+        box.set_top(b, bestP + bandPts / 2)
+        box.set_bottom(b, bestP - bandPts / 2)
+        box.set_bgcolor(b, color.new(c, isH ? 78 : 84))
+        box.set_border_color(b, color.new(c, 100))
+        box.set_text(b, showLbl ? (isH ? "HVN  " : "LVN  ") + txt : "")
+        box.set_text_color(b, color.new(c, 0))
+        k += 1
+        ii := jj
+    if k < 40
+        for r = k to 39
+            b = array.get(bands, r)
+            box.set_bgcolor(b, color.new(color.gray, 100))
+            box.set_text(b, "")

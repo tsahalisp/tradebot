@@ -1,0 +1,160 @@
+//@version=5
+indicator("Imbalance Zones", overlay=true)
+
+// A buy imbalance at price p: ask volume at p is at least ratio% of the bid volume one level below.
+// A sell imbalance at p: bid volume at p is at least ratio% of the ask volume one level above.
+// N or more in a row (stacked) make a zone. Zones last lenBars bars and vanish once price trades back into them.
+ratio     = input.float(500.0, "Min imbalance ratio (%)", minval=100)
+stackN    = input.int(3, "Min levels stacked", minval=2, maxval=20)
+minVol    = input.float(10.0, "Min volume at each imbalanced level", minval=0)
+minStack  = input.float(100.0, "Min total volume of the stack", minval=0)
+lenBars   = input.int(20, "Line length (bars)", minval=1, maxval=1000)
+tillTouch = input.bool(false, "Remove a zone once price trades into it")
+showLabel = input.bool(true, "Show label (average ratio x | stack volume)")
+lineW     = input.int(1, "Line width", minval=1, maxval=6)
+buyCol    = input.color(color.new(#26A69A, 10), "Buy lines")
+sellCol   = input.color(color.new(#EF5350, 10), "Sell lines")
+maxZones  = input.int(400, "Max zones kept", minval=1, maxval=800)
+keepHours = input.int(24, "Keep zones from the last (hours)", minval=1, maxval=240)
+ignoreZero = input.bool(false, "Ignore zero values")
+
+var zLines = array.new_line()
+var zCnt = array.new_int()
+var zLab = array.new_label()
+var zTop = array.new_float()
+var zBot = array.new_float()
+var zEnd = array.new_int()
+var zTime = array.new_float()
+
+f_remove(i) =>
+    // lines of zone i sit at offset = sum of earlier counts
+    off = 0
+    if i > 0
+        for q = 0 to i - 1
+            off += array.get(zCnt, q)
+    c = array.get(zCnt, i)
+    for q = 1 to c
+        line.delete(array.get(zLines, off))
+        array.remove(zLines, off)
+    label.delete(array.get(zLab, i))
+    array.remove(zCnt, i)
+    array.remove(zTime, i)
+    array.remove(zLab, i)
+    array.remove(zTop, i)
+    array.remove(zBot, i)
+    array.remove(zEnd, i)
+    0
+
+// 1) expire or remove touched zones (before adding this bar's new ones)
+if array.size(zCnt) > 0
+    for r = 0 to array.size(zCnt) - 1
+        i = array.size(zCnt) - 1 - r
+        if i < array.size(zCnt)
+            live = bar_index <= array.get(zEnd, i)
+            touched = tillTouch and live and bar_index > array.get(zEnd, i) - lenBars and low <= array.get(zTop, i) and high >= array.get(zBot, i)
+            old = float(time) - array.get(zTime, i) > keepHours * 3600000.0
+            if touched or old
+                f_remove(i)
+
+// 2) read this bar's footprint, sorted by price
+lv = footprint.levels()
+n = array.size(lv)
+var pr = array.new_float()
+var bd = array.new_float()
+var ak = array.new_float()
+array.clear(pr)
+array.clear(bd)
+array.clear(ak)
+if n > 0
+    for i = 0 to n - 1
+        l = array.get(lv, i)
+        array.push(pr, float(l.price))
+        array.push(bd, float(l.bid))
+        array.push(ak, float(l.ask))
+    // insertion sort by price, ascending
+    if n > 1
+        for i = 1 to n - 1
+            j = i
+            while j > 0 and array.get(pr, j - 1) > array.get(pr, j)
+                tp = array.get(pr, j)
+                tb = array.get(bd, j)
+                ta = array.get(ak, j)
+                array.set(pr, j, array.get(pr, j - 1))
+                array.set(bd, j, array.get(bd, j - 1))
+                array.set(ak, j, array.get(ak, j - 1))
+                array.set(pr, j - 1, tp)
+                array.set(bd, j - 1, tb)
+                array.set(ak, j - 1, ta)
+                j -= 1
+
+f_addZone(i0, i1, isBuy, bestR, bestV) =>
+    col = isBuy ? buyCol : sellCol
+    for q = i0 to i1
+        p = array.get(pr, q)
+        array.push(zLines, line.new(bar_index, p, bar_index + lenBars, p, color=col, width=lineW))
+    top = array.get(pr, i1)
+    bot = array.get(pr, i0)
+    lb = label.new(bar_index + lenBars, (top + bot) / 2, showLabel ? str.tostring(bestR, "#.#") + "x | " + str.tostring(bestV, "#") : "", style=label.style_label_left, color=color.new(color.black, 100), textcolor=col, size=size.tiny)
+    array.push(zCnt, i1 - i0 + 1)
+    array.push(zLab, lb)
+    array.push(zTop, top)
+    array.push(zBot, bot)
+    array.push(zEnd, bar_index + lenBars)
+    array.push(zTime, float(time))
+    0
+
+// 3) find stacked runs
+if n >= stackN + 1
+    runB = 0
+    bI0 = 0
+    bR = 0.0
+    bV = 0.0
+    runS = 0
+    sI0 = 0
+    sR = 0.0
+    sV = 0.0
+    for i = 0 to n - 1
+        // buy imbalance at i: ask(i) vs bid(i-1)
+        isB = false
+        rB = 0.0
+        if i > 0
+            a = array.get(ak, i)
+            b = array.get(bd, i - 1)
+            rB := b == 0 ? (a > 0 ? 99.9 : 0.0) : a / b
+            isB := a >= minVol and a > 0 and (b == 0 ? not ignoreZero : rB * 100 >= ratio)
+        if isB
+            if runB == 0
+                bI0 := i
+                bR := 0.0
+                bV := 0.0
+            runB += 1
+            bR += math.min(rB, 99.9)
+            bV += array.get(ak, i)
+        if (not isB or i == n - 1) and runB > 0
+            if runB >= stackN and bV >= minStack
+                f_addZone(bI0, isB ? i : i - 1, true, bR / runB, bV)
+            runB := 0
+        // sell imbalance at i: bid(i) vs ask(i+1)
+        isS = false
+        rS = 0.0
+        if i < n - 1
+            b2 = array.get(bd, i)
+            a2 = array.get(ak, i + 1)
+            rS := a2 == 0 ? (b2 > 0 ? 99.9 : 0.0) : b2 / a2
+            isS := b2 >= minVol and b2 > 0 and (a2 == 0 ? not ignoreZero : rS * 100 >= ratio)
+        if isS
+            if runS == 0
+                sI0 := i
+                sR := 0.0
+                sV := 0.0
+            runS += 1
+            sR += math.min(rS, 99.9)
+            sV += array.get(bd, i)
+        if (not isS or i == n - 1) and runS > 0
+            if runS >= stackN and sV >= minStack
+                f_addZone(sI0, isS ? i : i - 1, false, sR / runS, sV)
+            runS := 0
+
+// 4) keep the newest maxZones
+while array.size(zCnt) > maxZones
+    f_remove(0)
