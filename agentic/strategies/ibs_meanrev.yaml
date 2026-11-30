@@ -15,6 +15,13 @@ timeframe: 1d            # 1m 5m 15m 1h 1d. Only used for labels and time filter
 account:
   starting_equity: 10000
 
+# Tunable numbers. Reference them below as "$name". Walk-forward validation
+# tries the values listed in validation.grid; plain backtests use these.
+params:
+  ibs_entry: 0.2
+  ibs_exit: 0.8
+  stop_atr: 2.0
+
 # Indicators are computed once per bar and become columns you can reference
 # by name in conditions. Built-in types: sma, ema, rsi, atr, ibs, highest,
 # lowest, pct_change. Add your own in core/indicators.py.
@@ -32,14 +39,14 @@ entry:
   long:
     mode: all
     conditions:
-      - [ibs, "<", 0.2]
+      - [ibs, "<", $ibs_entry]
       - [close, ">", sma200]
   short: null            # same shape as long. null = long-only.
   # Optional: map one column to a 0-1 confidence score (linear, clipped).
-  # Here IBS 0.2 -> 0.0 confidence, IBS 0.0 -> 1.0.
+  # Here IBS at the entry threshold -> 0.0 confidence, IBS 0.0 -> 1.0.
   confidence:
     column: ibs
-    at_zero: 0.2
+    at_zero: $ibs_entry
     at_one: 0.0
   min_confidence: 0.0    # signals below this are logged and rejected
 
@@ -48,9 +55,9 @@ exit:
   long:                  # rule-based exit, checked on the bar close
     mode: any
     conditions:
-      - [ibs, ">", 0.8]
+      - [ibs, ">", $ibs_exit]
   short: null
-  stop_loss:   {type: atr, column: atr14, multiple: 2.0}   # or {type: pct, value: 0.02} or null
+  stop_loss:   {type: atr, column: atr14, multiple: $stop_atr}   # or {type: pct, value: 0.02} or null
   take_profit: null                                        # e.g. {type: r_multiple, value: 2.0}
   max_bars_held: 5       # time stop; null to disable
 
@@ -84,3 +91,27 @@ costs:
   commission_per_share: 0.005
   min_commission: 1.0
   slippage_bps: 2              # paid on every fill, in the adverse direction
+
+# ── Financing ────────────────────────────────────────────────────────────────
+# Idle cash earns cash_rate. Negative cash (leverage) pays cash_rate + margin_spread.
+# Shorts pay short_borrow_fee on their market value. All annual fractions.
+# For real data, point cash_rate_csv at a FRED DTB3 download (3-month T-bill);
+# it overrides cash_rate and uses the rate in effect on each day.
+financing:
+  cash_rate: 0.02
+  cash_rate_csv: null          # e.g. data/DTB3.csv
+  margin_spread: 0.015
+  short_borrow_fee: 0.005
+
+# ── Validation (validate.py) ─────────────────────────────────────────────────
+# Decide these BEFORE looking at results, and don't change them afterwards.
+validation:
+  train_years: 3               # pick params on this many past years...
+  test_years: 1                # ...then trade this many years untouched, roll forward
+  holdout_years: 2             # most recent years: locked until validate.py --holdout
+  objective: sharpe            # how params are picked: sharpe | expectancy_r | net_pnl
+  min_trades: 10               # params with fewer trades in a train window are skipped
+  shuffles: 200                # shuffled-data copies for the noise test
+  grid:                        # every combination is tried in every train window
+    ibs_entry: [0.1, 0.2, 0.3]
+    stop_atr: [1.5, 2.0, 3.0]

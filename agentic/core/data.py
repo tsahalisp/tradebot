@@ -83,3 +83,29 @@ def write_sample_csv(path: str | Path, **kwargs) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     synthetic_random_walk(**kwargs).round(4).to_csv(path)
     return path
+
+
+def planted_ibs_reversal(n_bars: int = 2520, edge: float = 0.004, start_price: float = 100.0,
+                         daily_vol: float = 0.012, seed: int = 7, start: str = "2015-01-02") -> pd.DataFrame:
+    """Random walk with a KNOWN edge planted: after a bar closes near its low
+    (IBS < 0.2), the next bar's open-to-close move gets +`edge` on average.
+
+    Used only to check that validation finds a real effect when one exists.
+    A test that can't find a planted edge is useless; one that finds edges in
+    pure noise is worse.
+    """
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(start=start, periods=n_bars)
+    o, h, l, c = (np.empty(n_bars) for _ in range(4))
+    prev, prev_ibs = start_price, 0.5
+    for i in range(n_bars):
+        o[i] = prev * np.exp(rng.normal(0, daily_vol * 0.3))
+        drift = edge if prev_ibs < 0.2 else 0.0
+        c[i] = o[i] * np.exp(rng.normal(drift, daily_vol * 0.95))
+        h[i] = max(o[i], c[i]) * np.exp(abs(rng.normal(0, daily_vol * 0.5)))
+        l[i] = min(o[i], c[i]) * np.exp(-abs(rng.normal(0, daily_vol * 0.5)))
+        prev_ibs = (c[i] - l[i]) / (h[i] - l[i]) if h[i] > l[i] else 0.5
+        prev = c[i]
+    vol = rng.integers(50_000_000, 120_000_000, n_bars).astype(float)
+    return pd.DataFrame({"open": o, "high": h, "low": l, "close": c, "volume": vol},
+                        index=pd.DatetimeIndex(idx, name="timestamp"))

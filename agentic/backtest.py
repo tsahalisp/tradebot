@@ -44,6 +44,7 @@ from core.engine import Engine  # noqa: E402
 from core.execution import PaperBroker  # noqa: E402
 from core.indicators import add_indicators  # noqa: E402
 from core.journal import Journal, performance_stats, period_totals  # noqa: E402
+from core.validation import split_holdout  # noqa: E402
 
 SAMPLE_CSV = ROOT / "data" / "sample_daily.csv"
 
@@ -57,7 +58,7 @@ def run_backtest(cfg: dict, df: pd.DataFrame, run_dir: Path, quiet: bool = True)
         engine.on_bar(i)
     engine.close_all(len(bars) - 1)
     journal.close()
-    trades = pd.read_csv(run_dir / "trades.csv", parse_dates=["entry_time", "exit_time"])
+    trades = pd.DataFrame(engine.trades, columns=pd.read_csv(run_dir / "trades.csv", nrows=0).columns)
     equity = pd.Series({t: v for t, v, *_ in engine.equity_curve}, name="equity")
     return trades, equity, pd.DataFrame(engine.signals_seen), engine
 
@@ -98,8 +99,8 @@ def slippage_sensitivity(cfg: dict, df: pd.DataFrame, run_dir: Path) -> list[dic
     for mult in (0, 1, 2, 4):
         c = copy.deepcopy(cfg)
         c["costs"]["slippage_bps"] = base_bps * mult
-        t, eq, _, _ = run_backtest(c, df, run_dir / "sensitivity" / f"slip_{mult}x")
-        st = performance_stats(t, eq, c["account"]["starting_equity"])
+        t, eq, _, e = run_backtest(c, df, run_dir / "sensitivity" / f"slip_{mult}x")
+        st = performance_stats(t, eq, c["account"]["starting_equity"], e.rates, e.financing_total)
         rows.append({"multiplier": mult, "slippage_bps": c["costs"]["slippage_bps"],
                      "net_pnl": st["net_pnl"], "expectancy_r": st.get("expectancy_r")})
     return rows
@@ -128,8 +129,14 @@ def make_report(path: Path, cfg, bars, trades, equity, follow, sens, stats, sour
     bh = bars["close"] / bars["close"].iloc[0] * start
     a.plot(equity.index, equity.values, color=BLUE, lw=1.6, label="Strategy")
     a.plot(bh.index, bh.values, color=ORANGE, lw=1.2, label="Buy & hold")
-    a.axhline(start, color=GRAY, lw=0.8, ls="--")
-    a.set_title(f"Equity: strategy {stats['return_pct']:+.1f}% vs buy & hold {(bh.iloc[-1]/start-1)*100:+.1f}%")
+    from core.financing import RateSource
+    idx = equity.index
+    days = np.r_[0.0, np.diff(idx.as_unit("ns").asi8) / 86_400e9]
+    rate = RateSource(cfg["financing"]).annual_array(idx[np.r_[0, np.arange(len(idx) - 1)]])
+    cash = start * np.cumprod(1 + rate * days / 365.0)
+    a.plot(idx, cash, color=GRAY, lw=1.2, ls="--", label="Cash only")
+    a.set_title(f"Equity: strategy {stats['return_pct']:+.1f}% | cash {(cash[-1]/start-1)*100:+.1f}% | "
+                f"buy & hold {(bh.iloc[-1]/start-1)*100:+.1f}%")
     a.set_ylabel("Account value ($)")
     a.legend(frameon=False, loc="upper left")
 
@@ -214,6 +221,8 @@ def main(argv=None) -> None:
     ap.add_argument("--end")
     ap.add_argument("--horizon", type=int, default=None, help="bars for signal follow-through (default: max_bars_held or 5)")
     ap.add_argument("--verbose", action="store_true", help="print every signal and trade")
+    ap.add_argument("--include-holdout", action="store_true",
+                    help="also run over the locked holdout years (spends them: don't, until the end)")
     args = ap.parse_args(argv)
 
     cfg = load_strategy(args.strategy)
@@ -224,6 +233,14 @@ def main(argv=None) -> None:
         if not path.exists() and path == SAMPLE_CSV:
             write_sample_csv(SAMPLE_CSV)
         df, source = load_csv(path), str(path)
+    # The most recent validation.holdout_years are locked for validate.py --holdout.
+    # Looking at them here, even once, would spend them.
+    hold_note = None
+    if not args.include_holdout:
+        df, hold = split_holdout(df, cfg["validation"]["holdout_years"])
+        if len(hold):
+            hold_note = f"{hold.index[0].date()} to {hold.index[-1].date()} (locked)"
+            print(f"Skipping holdout {hold_note}. --include-holdout to override.")
     if args.start:
         df = df[df.index >= args.start]
     if args.end:
@@ -231,7 +248,8 @@ def main(argv=None) -> None:
 
     run_dir = ROOT / "backtests" / f"{cfg['name']}_{datetime.now():%Y%m%d_%H%M%S}"
     trades, equity, signals, engine = run_backtest(cfg, df, run_dir, quiet=not args.verbose)
-    stats = performance_stats(trades, equity, cfg["account"]["starting_equity"])
+    stats = performance_stats(trades, equity, cfg["account"]["starting_equity"], engine.rates,
+                              engine.financing_total)
 
     horizon = args.horizon or cfg["exit"]["max_bars_held"] or 5
     follow = signal_follow_through(engine.bars, signals, horizon)
@@ -241,6 +259,7 @@ def main(argv=None) -> None:
     summary = {
         "strategy": cfg["name"], "data": source, "bars": len(df),
         "period": [str(df.index[0].date()), str(df.index[-1].date())],
+        "holdout_skipped": hold_note,
         "stats": stats, "buy_and_hold_return_pct": round(bh_ret, 2),
         "signal_follow_through": {k: v for k, v in follow.items() if not k.startswith("_")},
         "slippage_sensitivity": sens,

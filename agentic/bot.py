@@ -85,7 +85,7 @@ class Bot:
         if self.engine is None:
             self.engine = Engine(self.cfg, bars, self.broker, self.journal)
         else:
-            self.engine.bars = bars
+            self.engine.set_bars(bars)
         self.engine.on_bar(len(bars) - 1)
         self._snapshot(ts)
 
@@ -108,7 +108,8 @@ class Bot:
             self.on_new_bar(ts, row)
         trades = pd.read_csv(self.run_dir / "trades.csv")
         eq = pd.Series({t: v for t, v, *_ in self.engine.equity_curve})
-        stats = performance_stats(trades, eq, self.cfg["account"]["starting_equity"])
+        stats = performance_stats(trades, eq, self.cfg["account"]["starting_equity"],
+                                  self.engine.rates, self.engine.financing_total)
         self.journal.log.info("DONE   %s", json.dumps(stats))
         self.journal.close()
         return stats
@@ -130,6 +131,8 @@ def main(argv=None) -> None:
     ap.add_argument("--once", action="store_true", help="evaluate the last bar only and exit")
     ap.add_argument("--speed", type=float, default=0.0, help="seconds to sleep between replayed bars")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--include-holdout", action="store_true",
+                    help="replay through the locked holdout years too (spends them)")
     args = ap.parse_args(argv)
 
     cfg = load_strategy(args.strategy)
@@ -141,6 +144,14 @@ def main(argv=None) -> None:
     if args.once:
         print(json.dumps(run_once(cfg, df), indent=2))
         return
+
+    # Replaying history: stop before the locked holdout years, same as backtest.py.
+    if not args.include_holdout:
+        from core.validation import split_holdout
+        df, hold = split_holdout(df, cfg["validation"]["holdout_years"])
+        if len(hold):
+            print(f"Replay stops before holdout {hold.index[0].date()} to {hold.index[-1].date()} "
+                  f"(--include-holdout to override)")
 
     run_dir = ROOT / "logs" / f"{cfg['name']}_{args.mode}_{datetime.now():%Y%m%d_%H%M%S}"
     stats = Bot(cfg, args.mode, run_dir, quiet=args.quiet).run(ReplayFeed(df, args.speed))

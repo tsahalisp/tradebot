@@ -1,8 +1,10 @@
-"""The decision loop for ONE bar. bot.py and backtest.py both drive this class,
-so the backtest runs the exact code the bot runs, not a re-implementation.
+"""The decision loop for ONE bar. bot.py, backtest.py and validate.py all drive
+this class, so every test runs the exact code the bot runs.
 
 Order of operations on bar i (timestamps in brackets):
 
+  0. [open i]   credit/charge financing for the time since bar i-1
+                (interest on idle cash, margin interest, short borrow fee)
   1. [open i]   fill orders queued at the close of bar i-1
   2. [during i] check stops / targets against the bar's high and low
   3. [close i]  mark to market, enforce the daily loss limit (halt + flatten)
@@ -14,14 +16,15 @@ removes the most common backtest look-ahead bug by construction.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import pandas as pd
 
 from .execution import Broker, Fill
+from .financing import RateSource, accrual
 from .journal import Journal
 from .risk import RiskManager
-from .signals import evaluate_entry, evaluate_exit
+from .signals import BarView, evaluate_entry, evaluate_exit
 
 
 @dataclass
@@ -57,26 +60,36 @@ class PendingOrder:
     reason: str = ""
 
 
-@dataclass
 class Engine:
-    cfg: dict
-    bars: pd.DataFrame         # OHLCV + indicator columns, full history known so far
-    broker: Broker
-    journal: Journal
-    risk: RiskManager = field(init=False)
-    positions: list[Position] = field(default_factory=list)
-    pending: list[PendingOrder] = field(default_factory=list)
-    equity_curve: list[tuple] = field(default_factory=list)
-    signals_seen: list[dict] = field(default_factory=list)
-    _next_id: int = 1
+    def __init__(self, cfg: dict, bars: pd.DataFrame, broker: Broker, journal: Journal):
+        self.cfg, self.broker, self.journal = cfg, broker, journal
+        self.start_equity = float(cfg["account"]["starting_equity"])
+        self.risk = RiskManager(cfg, equity=self.start_equity)
+        self.rates = RateSource(cfg["financing"])
+        self.positions: list[Position] = []
+        self.pending: list[PendingOrder] = []
+        self.equity_curve: list[tuple] = []     # (timestamp, equity, cash, open positions)
+        self.signals_seen: list[dict] = []
+        self.trades: list[dict] = []            # closed trades, same rows as trades.csv
+        self.financing_total = 0.0
+        self._next_id = 1
+        self._last_ts: pd.Timestamp | None = None
+        self._short_value = 0.0
+        self.set_bars(bars)
 
-    def __post_init__(self):
-        self.risk = RiskManager(self.cfg, equity=float(self.cfg["account"]["starting_equity"]))
+    def set_bars(self, bars: pd.DataFrame) -> None:
+        """Give the engine a new (longer) history. The bot calls this each bar."""
+        self.bars = bars
+        self.view = BarView(bars)
+
+    def _row(self, i: int) -> dict:
+        return {c: a[i] for c, a in self.view.cols.items()}
 
     # ── public ───────────────────────────────────────────────────────────────
     def on_bar(self, i: int) -> None:
-        bar = self.bars.iloc[i]
-        ts = self.bars.index[i]
+        bar = self._row(i)
+        ts = self.view.index[i]
+        self._accrue(ts)                                # 0
         self.risk.start_bar(ts.date())
 
         self._fill_pending(bar, ts)                     # 1
@@ -90,11 +103,12 @@ class Engine:
             self._mark(bar)
         self._queue_rule_exits(bar, ts, i)              # 4
         self._evaluate_entry(bar, ts, i)                # 5
+        self._last_ts = ts
         self.equity_curve.append((ts, self.risk.equity, self.risk.cash, len(self.positions)))
 
     def close_all(self, i: int, reason: str = "end_of_data") -> None:
-        """Flatten at bar i's close (used when a backtest runs out of data)."""
-        bar, ts = self.bars.iloc[i], self.bars.index[i]
+        """Flatten at bar i's close (end of a backtest or a validation window)."""
+        bar, ts = self._row(i), self.view.index[i]
         for p in list(self.positions):
             self._close(p, self.broker.market_at_close(p.side == "short", p.qty, bar), ts, reason)
         self.pending.clear()
@@ -103,6 +117,18 @@ class Engine:
             self.equity_curve[-1] = (ts, self.risk.equity, self.risk.cash, 0)
 
     # ── steps ────────────────────────────────────────────────────────────────
+    def _accrue(self, ts) -> None:
+        if self._last_ts is None:
+            return
+        years = (ts - self._last_ts).total_seconds() / (365 * 86400)
+        if years <= 0:
+            return
+        amt = accrual(self.risk.cash, self._short_value, self.rates.annual(self._last_ts), years,
+                      self.cfg["financing"])
+        if amt:
+            self.risk.on_cash_flow(amt)
+            self.financing_total += amt
+
     def _fill_pending(self, bar, ts) -> None:
         orders, self.pending = self.pending, []
         for o in orders:
@@ -145,7 +171,7 @@ class Engine:
             if tf.get("flatten_at") and ts.strftime("%H:%M") >= tf["flatten_at"]:
                 self._close(p, self.broker.market_at_close(p.side == "short", p.qty, bar), ts, "session_flatten")
                 continue
-            hit, why = evaluate_exit(self.bars, i, p.side, self.cfg)
+            hit, why = evaluate_exit(self.view, i, p.side, self.cfg)
             max_bars = self.cfg["exit"]["max_bars_held"]
             if not hit and max_bars and p.bars_held >= max_bars:
                 hit, why = True, f"time stop ({max_bars} bars)"
@@ -154,7 +180,7 @@ class Engine:
                 self.journal.event("exit_queued", ts, trade_id=p.trade_id, reason=why)
 
     def _evaluate_entry(self, bar, ts, i) -> None:
-        sig = evaluate_entry(self.bars, i, self.cfg)
+        sig = evaluate_entry(self.view, i, self.cfg)
         if sig["signal"] == "NONE":
             self.journal.signal(sig, "none")
             return
@@ -180,6 +206,7 @@ class Engine:
     # ── helpers ──────────────────────────────────────────────────────────────
     def _mark(self, bar) -> None:
         open_value = sum(p.sign * p.qty * bar["close"] for p in self.positions)
+        self._short_value = sum(p.qty * bar["close"] for p in self.positions if p.side == "short")
         self.risk.mark(open_value)
 
     def _close(self, p: Position, fill: Fill, ts, reason: str) -> None:
@@ -190,7 +217,7 @@ class Engine:
         pnl = gross - fees
         self.risk.on_trade_closed(pnl)
         per_share_risk = (p.initial_risk_usd / p.qty) if p.initial_risk_usd else None
-        self.journal.trade({
+        row = {
             "trade_id": p.trade_id, "strategy": self.cfg["name"], "symbol": self.cfg["symbol"],
             "side": p.side, "qty": p.qty, "entry_time": p.entry_time, "entry_price": round(p.entry_price, 4),
             "exit_time": ts, "exit_price": round(fill.price, 4), "stop": _r(p.stop), "target": _r(p.target),
@@ -200,7 +227,9 @@ class Engine:
             "mae_r": round(p.mae / per_share_risk, 3) if per_share_risk else None,
             "mfe_r": round(p.mfe / per_share_risk, 3) if per_share_risk else None,
             "signal_confidence": p.confidence, "signal_reason": p.reason,
-        })
+        }
+        self.trades.append(row)
+        self.journal.trade(row)
 
 
 def _r(x):

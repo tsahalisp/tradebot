@@ -45,7 +45,15 @@ def make_logger(run_dir: Path, name: str = "bot", quiet: bool = False) -> loggin
 
 
 class Journal:
-    def __init__(self, run_dir: str | Path, quiet: bool = False, log_all_signals: bool = True):
+    def __init__(self, run_dir: str | Path | None, quiet: bool = False, log_all_signals: bool = True):
+        """run_dir=None gives a silent journal (no files) for validation's many inner runs."""
+        self.enabled = run_dir is not None
+        if not self.enabled:
+            self.log = logging.getLogger("agentic.null")
+            self.log.handlers[:] = [logging.NullHandler()]
+            self.log.setLevel(logging.CRITICAL + 1)
+            self.log.propagate = False
+            return
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.log = make_logger(self.run_dir, quiet=quiet)
@@ -59,12 +67,16 @@ class Journal:
             self._trades.writeheader()
 
     def event(self, kind: str, bar_time, **data) -> None:
+        if not self.enabled:
+            return
         rec = {"logged_at": datetime.now().isoformat(timespec="seconds"),
                "bar_time": str(bar_time), "event": kind, **data}
         self._events.write(json.dumps(rec, default=_jsonable) + "\n")
 
     def signal(self, sig: dict, decision: str, **extra) -> None:
         """decision: 'taken', 'rejected', or 'none'. Every signal gets a reason."""
+        if not self.enabled:
+            return
         if sig["signal"] == "NONE" and decision == "none" and not self.log_all_signals:
             return
         self.event("signal", sig["timestamp"], decision=decision, **sig, **extra)
@@ -74,6 +86,8 @@ class Journal:
                           f" | {extra['detail']}" if extra.get("detail") else "")
 
     def trade(self, row: dict) -> None:
+        if not self.enabled:
+            return
         self._trades.writerow({k: row.get(k) for k in TRADE_FIELDS})
         self._trades_fh.flush()
         self.event("trade_closed", row["exit_time"], **row)
@@ -82,6 +96,8 @@ class Journal:
                       row["exit_price"], row["pnl"], row["r_multiple"] or 0, row["exit_reason"])
 
     def close(self) -> None:
+        if not self.enabled:
+            return
         self._events.close()
         self._trades_fh.close()
 
@@ -96,8 +112,14 @@ def _jsonable(o):
     return str(o)
 
 
-def performance_stats(trades: pd.DataFrame, equity: pd.Series, starting_equity: float) -> dict:
-    """Headline numbers. `equity` is per-bar account equity indexed by timestamp."""
+def performance_stats(trades: pd.DataFrame, equity: pd.Series, starting_equity: float,
+                      rates=None, financing: float = 0.0) -> dict:
+    """Headline numbers. `equity` is per-bar account equity indexed by timestamp.
+
+    sharpe_excess is the Sharpe of returns above the cash rate (0 for sitting in cash).
+    financing is the net of cash interest earned minus margin/borrow costs paid.
+    """
+    from .financing import excess_sharpe
     out: dict = {"trades": int(len(trades))}
     final = float(equity.iloc[-1]) if len(equity) else starting_equity
     out["net_pnl"] = round(final - starting_equity, 2)
@@ -107,7 +129,12 @@ def performance_stats(trades: pd.DataFrame, equity: pd.Series, starting_equity: 
 
     daily = equity.resample("1D").last().dropna()
     rets = daily.pct_change().dropna()
-    out["sharpe_daily_252"] = round(float(rets.mean() / rets.std() * math.sqrt(252)), 2) if rets.std() > 0 else None
+    if rates is not None and len(equity) > 2:
+        # Above-cash Sharpe. A raw Sharpe would count interest on idle cash as skill.
+        out["sharpe_excess"] = round(excess_sharpe(equity.index, equity.values, starting_equity, rates), 2)
+    else:
+        out["sharpe_daily_252"] = round(float(rets.mean() / rets.std() * math.sqrt(252)), 2) if rets.std() > 0 else None
+    out["financing"] = round(financing, 2)
 
     if len(trades):
         pnl = trades["pnl"].astype(float)

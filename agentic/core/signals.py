@@ -23,16 +23,30 @@ import pandas as pd
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
-def _value(bars: pd.DataFrame, ref: Any, i: int) -> float:
+class BarView:
+    """The bars as plain numpy arrays. Reading arr[i] is ~100x faster than
+    df[col].iloc[i], which matters when validation runs the engine thousands of times."""
+
+    def __init__(self, df: pd.DataFrame):
+        self.index = df.index
+        self.cols = {c: df[c].to_numpy(dtype=float) for c in df.columns}
+        self.columns = list(self.cols)
+
+
+def as_view(bars) -> BarView:
+    return bars if isinstance(bars, BarView) else BarView(bars)
+
+
+def _value(bars: BarView, ref: Any, i: int) -> float:
     """A condition operand is either a number or a column name."""
     if isinstance(ref, (int, float)):
         return float(ref)
-    if ref not in bars.columns:
-        raise KeyError(f"Condition references unknown column '{ref}'. Available: {list(bars.columns)}")
-    return float(bars[ref].iloc[i])
+    if ref not in bars.cols:
+        raise KeyError(f"Condition references unknown column '{ref}'. Available: {bars.columns}")
+    return float(bars.cols[ref][i])
 
 
-def _check(bars: pd.DataFrame, cond: list, i: int) -> dict:
+def _check(bars: BarView, cond: list, i: int) -> dict:
     left, op, right = cond
     lv, rv = _value(bars, left, i), _value(bars, right, i)
     if math.isnan(lv) or math.isnan(rv):
@@ -50,8 +64,9 @@ def _check(bars: pd.DataFrame, cond: list, i: int) -> dict:
     return {"rule": f"{left} {op} {right}", "left": round(lv, 6), "right": round(rv, 6), "passed": bool(passed)}
 
 
-def evaluate_block(bars: pd.DataFrame, block: dict | None, i: int) -> tuple[bool, list[dict]]:
+def evaluate_block(bars, block: dict | None, i: int) -> tuple[bool, list[dict]]:
     """Evaluate one {mode, conditions} block. Returns (passed, per-condition checks)."""
+    bars = as_view(bars)
     if not block:
         return False, []
     checks = [_check(bars, c, i) for c in block.get("conditions", [])]
@@ -72,7 +87,7 @@ def time_filter_ok(ts: pd.Timestamp, tf: dict) -> tuple[bool, str]:
     return True, ""
 
 
-def _confidence(bars: pd.DataFrame, i: int, spec: dict | None, checks: list[dict]) -> float:
+def _confidence(bars: BarView, i: int, spec: dict | None, checks: list[dict]) -> float:
     """Linear map of one column to 0-1, or fraction of conditions passed if no spec."""
     if not spec:
         return sum(c["passed"] for c in checks) / len(checks) if checks else 0.0
@@ -83,9 +98,10 @@ def _confidence(bars: pd.DataFrame, i: int, spec: dict | None, checks: list[dict
     return float(min(1.0, max(0.0, (x - lo) / (hi - lo))))
 
 
-def evaluate_entry(bars: pd.DataFrame, i: int, cfg: dict) -> dict:
+def evaluate_entry(bars, i: int, cfg: dict) -> dict:
+    bars = as_view(bars)
     ts = bars.index[i]
-    base = {"timestamp": ts.isoformat(), "symbol": cfg["symbol"], "price": float(bars["close"].iloc[i])}
+    base = {"timestamp": ts.isoformat(), "symbol": cfg["symbol"], "price": float(bars.cols["close"][i])}
     entry = cfg["entry"]
 
     long_ok, long_checks = evaluate_block(bars, entry["long"], i)
@@ -116,7 +132,7 @@ def evaluate_entry(bars: pd.DataFrame, i: int, cfg: dict) -> dict:
             "reason": f"{action}: {passed}"}
 
 
-def evaluate_exit(bars: pd.DataFrame, i: int, side: str, cfg: dict) -> tuple[bool, str]:
+def evaluate_exit(bars, i: int, side: str, cfg: dict) -> tuple[bool, str]:
     """Rule-based exit for an open position on `side` ('long' or 'short')."""
     ok, checks = evaluate_block(bars, cfg["exit"][side], i)
     if ok:
